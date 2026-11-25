@@ -17,7 +17,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiohttp import ClientTimeout
 
 BOT_TOKEN = os.getenv("TOKEN")
-ADMIN_ID = 6113518001
+ADMIN_ID = 6905563310
 session = AiohttpSession(timeout=ClientTimeout(total=300))
 DB_PATH = "courses.db"
 PAGE_SIZE = 5
