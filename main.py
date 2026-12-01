@@ -1,8 +1,8 @@
 import asyncio
 import html
-import os
 import logging
 import random
+import os
 import string
 import aiosqlite
 from aiogram import Bot, Dispatcher, F
@@ -30,6 +30,7 @@ dp = Dispatcher(storage=MemoryStorage())
 
 class AdminStates(StatesGroup):
     waiting_greeting = State()
+    waiting_new_course = State()        # NEW: ждём содержимое нового курса
     waiting_edit_video = State()        # ждём новое видео для выбранного курса
     waiting_broadcast = State()
 
@@ -110,6 +111,13 @@ async def add_course(from_chat_id: int, message_id: int, title: str | None) -> s
         return code
 
 
+async def delete_course(course_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("DELETE FROM user_courses WHERE course_id=?", (course_id,))
+        await db.execute("DELETE FROM courses WHERE id=?", (course_id,))
+        await db.commit()
+
+
 async def get_course_by_code(code: str):
     async with aiosqlite.connect(DB_NAME) as db:
         cur = await db.execute(
@@ -180,6 +188,12 @@ async def apply_code_to_user(message: Message, code: str):
     await show_course(message.chat.id, message.from_user.id, idx)
 
 
+def build_course_link_kb(code: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔗 Показать ссылку", callback_data=f"showlink_{code}")]
+    ])
+
+
 # ============ КЛАВИАТУРЫ ============
 def user_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -189,6 +203,7 @@ def user_kb() -> InlineKeyboardMarkup:
 
 def admin_panel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Добавить курс", callback_data="ap_add_course")],
         [InlineKeyboardButton(text="✏️ Изменить приветствие", callback_data="ap_edit_greeting")],
         [InlineKeyboardButton(text="🎬 Заменить видео курса", callback_data="ap_edit_video")],
         [InlineKeyboardButton(text="📚 Список курсов", callback_data="ap_list_courses")],
@@ -236,7 +251,6 @@ async def show_course(chat_id: int, user_id: int, index: int, delete_msg: Messag
 
     caption = f"📚 Курс {index+1}/{total}"
     if course[2]:
-        # Telegram caption limit = 1024 chars
         max_title_len = max(0, 1024 - len(caption) - 2)
         caption += "\n\n" + course[2][:max_title_len]
 
@@ -250,7 +264,7 @@ async def show_course(chat_id: int, user_id: int, index: int, delete_msg: Messag
         )
     except Exception as e:
         logging.error(f"copy_message failed: {e}")
-        await bot.send_message(chat_id, "❌ Не удалось отправить видео.")
+        await bot.send_message(chat_id, "❌ Не удалось отправить курс.")
 
 
 # ============ ПАНЕЛЬ ============
@@ -265,9 +279,9 @@ async def show_admin_panel(chat_id: int, edit_msg: Message | None = None):
         "🛠 <b>Админ-панель</b>\n\n"
         f"👥 Пользователей: {total_users}\n"
         f"📚 Курсов: {total_courses}\n\n"
-        "💡 Чтобы создать новый курс — просто отправьте видео боту.\n"
-        "В подписи можно указать название курса.\n"
-        "Бот сразу вернёт готовую ссылку для пользователей.\n\n"
+        "💡 Нажмите «➕ Добавить курс» и отправьте содержимое "
+        "(видео, документ, аудио, фото или текст).\n"
+        "В подписи укажите название курса — бот сразу вернёт ссылку.\n\n"
         "Выберите действие:"
     )
 
@@ -322,6 +336,28 @@ async def cb_admin_panel(cb: CallbackQuery, state: FSMContext):
     await show_admin_panel(cb.message.chat.id, edit_msg=cb.message)
 
 
+@dp.callback_query(F.data == "ap_add_course")
+async def cb_add_course(cb: CallbackQuery, state: FSMContext):
+    if cb.from_user.id not in ADMIN_IDS:
+        await cb.answer("⛔ Нет прав", show_alert=True)
+        return
+    await state.set_state(AdminStates.waiting_new_course)
+    await cb.answer()
+    await cb.message.edit_text(
+        "➕ <b>Добавление курса</b>\n\n"
+        "Отправьте содержимое курса одним сообщением:\n"
+        "• 🎬 видео\n"
+        "• 📄 документ (PDF, ZIP и т.п.)\n"
+        "• 🎧 аудио\n"
+        "• 🖼 фото\n"
+        "• 📝 текст\n\n"
+        "В подписи (caption) укажите название курса — оно увидит пользователь.\n\n"
+        "/cancel — отмена",
+        parse_mode="HTML",
+        reply_markup=back_to_panel_kb()
+    )
+
+
 @dp.callback_query(F.data == "ap_edit_greeting")
 async def cb_edit_greeting(cb: CallbackQuery, state: FSMContext):
     if cb.from_user.id not in ADMIN_IDS:
@@ -349,7 +385,7 @@ async def cb_edit_video(cb: CallbackQuery, state: FSMContext):
 
     if not courses:
         await cb.message.edit_text(
-            "📚 Курсов пока нет. Отправьте видео, чтобы создать первый.",
+            "📚 Курсов пока нет. Нажмите «➕ Добавить курс», чтобы создать первый.",
             reply_markup=back_to_panel_kb()
         )
         return
@@ -361,7 +397,7 @@ async def cb_edit_video(cb: CallbackQuery, state: FSMContext):
     buttons.append([InlineKeyboardButton(text="◀️ В админ-панель", callback_data="admin_panel")])
 
     await cb.message.edit_text(
-        "🎬 Выберите курс, для которого нужно заменить видео:",
+        "🎬 Выберите курс, для которого нужно заменить содержимое:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
     )
 
@@ -391,7 +427,7 @@ async def cb_pick_course(cb: CallbackQuery, state: FSMContext):
     await state.update_data(code=code)
     await cb.answer()
     await cb.message.edit_text(
-        f"Отправьте новое видео для курса <code>{code}</code> (или /cancel):",
+        f"Отправьте новое содержимое для курса <code>{code}</code> (или /cancel):",
         parse_mode="HTML",
         reply_markup=back_to_panel_kb()
     )
@@ -409,14 +445,18 @@ async def cb_list_courses(cb: CallbackQuery):
         courses = await cur.fetchall()
 
     if not courses:
-        text = "📚 Курсов пока нет.\n\nОтправьте видео, чтобы создать первый курс."
-    else:
-        text = "📚 <b>Курсы:</b>\n\n"
-        for code, title in courses:
-            text += (
-                f"<code>{code}</code> — {html.escape(title or '(без названия)')}\n"
-                f"   🔗 {course_link(code)}\n\n"
-            )
+        text = "📚 Курсов пока нет.\n\nНажмите «➕ Добавить курс», чтобы создать первый."
+        await cb.message.edit_text(
+            text, parse_mode="HTML", reply_markup=back_to_panel_kb()
+        )
+        return
+
+    text = "📚 <b>Курсы:</b>\n\n"
+    for code, title in courses:
+        text += (
+            f"<code>{code}</code> — {html.escape(title or '(без названия)')}\n"
+            f"   🔗 {course_link(code)}\n\n"
+        )
 
     await cb.message.edit_text(
         text,
@@ -453,7 +493,79 @@ async def cb_show_link(cb: CallbackQuery):
     )
 
 
-# ============ FSM-ХЕНДЛЕРЫ ============
+# ============ FSM: ДОБАВЛЕНИЕ НОВОГО КУРСА ============
+@dp.message(AdminStates.waiting_new_course)
+async def save_new_course(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        await message.answer("⛔ Нет прав.")
+        return
+
+    # /команды (кроме /cancel, который ловит общий хендлер выше) — отмена
+    if message.text and message.text.startswith("/"):
+        await state.clear()
+        await message.answer("Действие отменено.")
+        return
+
+    # Определяем, есть ли вообще содержимое
+    if message.content_type == "text" and not message.text:
+        await message.answer("⚠️ Отправьте содержимое курса или /cancel.")
+        return
+
+    # Для текста название не задаём (текст и есть содержимое курса)
+    title = message.caption if message.content_type != "text" else None
+
+    code = await add_course(message.chat.id, message.message_id, title)
+    link = course_link(code)
+    await state.clear()
+
+    title_text = html.escape(title) if title else "—"
+    await message.answer(
+        f"✅ Курс создан!\n\n"
+        f"Код: <code>{code}</code>\n"
+        f"Название: {title_text}\n"
+        f"🔗 Ссылка: {link}\n\n"
+        f"<i>Перешлите ссылку пользователю — он сразу получит курс.</i>",
+        parse_mode="HTML",
+        reply_markup=build_course_link_kb(code),
+    )
+    await show_admin_panel(message.chat.id)
+
+
+# ============ FSM: ЗАМЕНА СОДЕРЖИМОГО КУРСА ============
+@dp.message(AdminStates.waiting_edit_video)
+async def save_edit_video(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("⛔ Нет прав.")
+        await state.clear()
+        return
+
+    if message.text and message.text.startswith("/"):
+        await state.clear()
+        await message.answer("Действие отменено.")
+        return
+
+    data = await state.get_data()
+    code = data.get("code")
+    if not code:
+        await state.clear()
+        await message.answer("⚠️ Не удалось определить курс. Попробуйте снова.")
+        return
+
+    title = message.caption if message.content_type != "text" else None
+    await update_course_video(code, message.chat.id, message.message_id, title)
+    await state.clear()
+
+    await message.answer(
+        f"✅ Содержимое курса <code>{code}</code> обновлено.\n"
+        f"🔗 Ссылка: {course_link(code)}",
+        parse_mode="HTML",
+        reply_markup=build_course_link_kb(code),
+    )
+    await show_admin_panel(message.chat.id)
+
+
+# ============ FSM: ПРИВЕТСТВИЕ И РАССЫЛКА ============
 @dp.message(AdminStates.waiting_greeting, F.text)
 async def save_greeting(message: Message, state: FSMContext):
     if message.text.startswith("/"):
@@ -464,41 +576,6 @@ async def save_greeting(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("✅ Приветствие обновлено.")
     await show_admin_panel(message.chat.id)
-
-
-@dp.message(AdminStates.waiting_edit_video, F.video)
-async def save_edit_video(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
-        await message.answer("⛔ Нет прав.")
-        await state.clear()
-        return
-
-    data = await state.get_data()
-    code = data.get("code")
-    if not code:
-        await state.clear()
-        await message.answer("⚠️ Не удалось определить курс. Попробуйте снова.")
-        return
-
-    await update_course_video(code, message.chat.id, message.message_id, message.caption)
-    await state.clear()
-
-    await message.answer(
-        f"✅ Видео для курса <code>{code}</code> обновлено.\n"
-        f"🔗 Ссылка: {course_link(code)}",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔗 Показать ссылку", callback_data=f"showlink_{code}")]
-        ])
-    )
-    await show_admin_panel(message.chat.id)
-
-
-@dp.message(AdminStates.waiting_edit_video)
-async def wrong_edit_video(message: Message):
-    if message.text and message.text.startswith("/"):
-        return
-    await message.answer("⚠️ Нужно отправить видео (или /cancel).", reply_markup=back_to_panel_kb())
 
 
 @dp.message(AdminStates.waiting_broadcast)
@@ -524,31 +601,6 @@ async def do_broadcast(message: Message, state: FSMContext):
             fail += 1
         await asyncio.sleep(0.05)
     await status.edit_text(f"✅ Рассылка завершена.\nУспешно: {ok}, ошибок: {fail}")
-    await show_admin_panel(message.chat.id)
-
-
-# ============ СОЗДАНИЕ КУРСА (админ отправляет видео) ============
-@dp.message(F.video, StateFilter(None))
-async def handle_admin_video(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
-        await message.answer("⛔ Отправлять видео может только админ.")
-        return
-
-    code = await add_course(message.chat.id, message.message_id, message.caption)
-    link = course_link(code)
-    title = html.escape(message.caption) if message.caption else "—"
-
-    await message.answer(
-        f"✅ Курс создан!\n\n"
-        f"Код: <code>{code}</code>\n"
-        f"Название: {title}\n"
-        f"🔗 Ссылка: {link}\n\n"
-        f"<i>Просто перешлите эту ссылку пользователю — он сразу получит курс.</i>",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔗 Показать ссылку", callback_data=f"showlink_{code}")]
-        ])
-    )
     await show_admin_panel(message.chat.id)
 
 
