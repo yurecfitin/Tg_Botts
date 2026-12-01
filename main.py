@@ -2,8 +2,8 @@ import asyncio
 import html
 import logging
 import random
-import os
 import string
+import os
 import aiosqlite
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, StateFilter
@@ -30,8 +30,9 @@ dp = Dispatcher(storage=MemoryStorage())
 
 class AdminStates(StatesGroup):
     waiting_greeting = State()
-    waiting_new_course = State()        # NEW: ждём содержимое нового курса
-    waiting_edit_video = State()        # ждём новое видео для выбранного курса
+    waiting_new_course_video = State()   # шаг 1: содержимое
+    waiting_new_course_title = State()   # шаг 2: название
+    waiting_edit_video = State()
     waiting_broadcast = State()
 
 
@@ -205,7 +206,7 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ Добавить курс", callback_data="ap_add_course")],
         [InlineKeyboardButton(text="✏️ Изменить приветствие", callback_data="ap_edit_greeting")],
-        [InlineKeyboardButton(text="🎬 Заменить видео курса", callback_data="ap_edit_video")],
+        [InlineKeyboardButton(text="🎬 Заменить содержимое курса", callback_data="ap_edit_video")],
         [InlineKeyboardButton(text="📚 Список курсов", callback_data="ap_list_courses")],
         [InlineKeyboardButton(text="📤 Рассылка", callback_data="ap_broadcast")],
     ])
@@ -279,9 +280,8 @@ async def show_admin_panel(chat_id: int, edit_msg: Message | None = None):
         "🛠 <b>Админ-панель</b>\n\n"
         f"👥 Пользователей: {total_users}\n"
         f"📚 Курсов: {total_courses}\n\n"
-        "💡 Нажмите «➕ Добавить курс» и отправьте содержимое "
-        "(видео, документ, аудио, фото или текст).\n"
-        "В подписи укажите название курса — бот сразу вернёт ссылку.\n\n"
+        "💡 Нажмите «➕ Добавить курс» — бот пошагово попросит "
+        "содержимое и название.\n\n"
         "Выберите действие:"
     )
 
@@ -341,17 +341,16 @@ async def cb_add_course(cb: CallbackQuery, state: FSMContext):
     if cb.from_user.id not in ADMIN_IDS:
         await cb.answer("⛔ Нет прав", show_alert=True)
         return
-    await state.set_state(AdminStates.waiting_new_course)
+    await state.set_state(AdminStates.waiting_new_course_video)
     await cb.answer()
     await cb.message.edit_text(
-        "➕ <b>Добавление курса</b>\n\n"
+        "➕ <b>Добавление курса — шаг 1 из 2</b>\n\n"
         "Отправьте содержимое курса одним сообщением:\n"
         "• 🎬 видео\n"
-        "• 📄 документ (PDF, ZIP и т.п.)\n"
+        "• 📄 документ\n"
         "• 🎧 аудио\n"
         "• 🖼 фото\n"
         "• 📝 текст\n\n"
-        "В подписи (caption) укажите название курса — оно увидит пользователь.\n\n"
         "/cancel — отмена",
         parse_mode="HTML",
         reply_markup=back_to_panel_kb()
@@ -445,9 +444,9 @@ async def cb_list_courses(cb: CallbackQuery):
         courses = await cur.fetchall()
 
     if not courses:
-        text = "📚 Курсов пока нет.\n\nНажмите «➕ Добавить курс», чтобы создать первый."
         await cb.message.edit_text(
-            text, parse_mode="HTML", reply_markup=back_to_panel_kb()
+            "📚 Курсов пока нет.\n\nНажмите «➕ Добавить курс», чтобы создать первый.",
+            reply_markup=back_to_panel_kb()
         )
         return
 
@@ -493,35 +492,77 @@ async def cb_show_link(cb: CallbackQuery):
     )
 
 
-# ============ FSM: ДОБАВЛЕНИЕ НОВОГО КУРСА ============
-@dp.message(AdminStates.waiting_new_course)
-async def save_new_course(message: Message, state: FSMContext):
+# ============ FSM: ДОБАВЛЕНИЕ КУРСА — ШАГ 1 (содержимое) ============
+@dp.message(AdminStates.waiting_new_course_video)
+async def step1_receive_content(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
         await state.clear()
         await message.answer("⛔ Нет прав.")
         return
 
-    # /команды (кроме /cancel, который ловит общий хендлер выше) — отмена
     if message.text and message.text.startswith("/"):
         await state.clear()
         await message.answer("Действие отменено.")
         return
 
-    # Определяем, есть ли вообще содержимое
-    if message.content_type == "text" and not message.text:
-        await message.answer("⚠️ Отправьте содержимое курса или /cancel.")
+    await state.update_data(
+        src_chat_id=message.chat.id,
+        src_message_id=message.message_id,
+        src_content_type=message.content_type,
+        src_caption=message.caption,
+    )
+    await state.set_state(AdminStates.waiting_new_course_title)
+
+    await message.answer(
+        "✅ Содержимое принято.\n\n"
+        "➕ <b>Добавление курса — шаг 2 из 2</b>\n\n"
+        "Отправьте <b>название курса</b> одним сообщением.\n"
+        "Или /skip — оставить без названия (подпись к содержимому тоже подойдёт).",
+        parse_mode="HTML",
+        reply_markup=back_to_panel_kb()
+    )
+
+
+# ============ FSM: ДОБАВЛЕНИЕ КУРСА — ШАГ 2 (название) ============
+@dp.message(AdminStates.waiting_new_course_title)
+async def step2_receive_title(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        await message.answer("⛔ Нет прав.")
         return
 
-    # Для текста название не задаём (текст и есть содержимое курса)
-    title = message.caption if message.content_type != "text" else None
+    if message.text and message.text.startswith("/cancel"):
+        await state.clear()
+        await message.answer("Действие отменено.")
+        return
 
-    code = await add_course(message.chat.id, message.message_id, title)
+    data = await state.get_data()
+    src_chat_id = data.get("src_chat_id")
+    src_message_id = data.get("src_message_id")
+    src_caption = data.get("src_caption")
+
+    if not src_chat_id or not src_message_id:
+        await state.clear()
+        await message.answer("⚠️ Потеряны данные шага 1. Начните заново: /admin.")
+        return
+
+    if message.text == "/skip":
+        title = src_caption
+    else:
+        if message.content_type != "text":
+            await message.answer(
+                "⚠️ Отправьте название обычным текстом или /skip."
+            )
+            return
+        title = message.text.strip() or src_caption
+
+    code = await add_course(src_chat_id, src_message_id, title)
     link = course_link(code)
     await state.clear()
 
     title_text = html.escape(title) if title else "—"
     await message.answer(
-        f"✅ Курс создан!\n\n"
+        f"✅ <b>Курс создан!</b>\n\n"
         f"Код: <code>{code}</code>\n"
         f"Название: {title_text}\n"
         f"🔗 Ссылка: {link}\n\n"
