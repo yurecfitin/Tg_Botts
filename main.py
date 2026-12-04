@@ -3,8 +3,8 @@ import html
 import logging
 import random
 import string
-import os
 import aiosqlite
+import os
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, StateFilter
 from aiogram.types import (
@@ -36,8 +36,7 @@ class AdminStates(StatesGroup):
     waiting_new_course_title = State()            # шаг 1
     waiting_new_course_media = State()            # шаг 2 — файлы
     waiting_new_course_media_caption = State()    # шаг 2 — описание к файлу
-    waiting_new_course_description = State()      # шаг 3
-    waiting_edit_media = State()                  # замена (файлы → /done)
+    waiting_edit_media = State()
     waiting_broadcast = State()
 
 
@@ -46,7 +45,6 @@ async def init_db():
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY)")
 
-        # --- миграция старой схемы courses(id, code, title, from_chat_id, message_id) ---
         cur = await db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='courses'"
         )
@@ -61,8 +59,7 @@ async def init_db():
                     CREATE TABLE courses (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         code TEXT UNIQUE NOT NULL,
-                        title TEXT,
-                        description TEXT
+                        title TEXT
                     )
                 """)
                 await db.execute("""
@@ -90,8 +87,7 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS courses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 code TEXT UNIQUE NOT NULL,
-                title TEXT,
-                description TEXT
+                title TEXT
             )
         """)
         await db.execute("""
@@ -105,12 +101,6 @@ async def init_db():
                 caption TEXT
             )
         """)
-
-        # --- мягкая миграция: добавить description/caption если их нет ---
-        cur = await db.execute("PRAGMA table_info(courses)")
-        cols = [r[1] for r in await cur.fetchall()]
-        if "description" not in cols:
-            await db.execute("ALTER TABLE courses ADD COLUMN description TEXT")
 
         cur = await db.execute("PRAGMA table_info(course_media)")
         cols = [r[1] for r in await cur.fetchall()]
@@ -165,11 +155,7 @@ async def set_greeting(text: str):
         await db.commit()
 
 
-async def add_course_with_media(
-    title: str | None,
-    description: str | None,
-    media: list[dict],
-) -> str:
+async def add_course_with_media(title: str | None, media: list[dict]) -> str:
     async with aiosqlite.connect(DB_NAME) as db:
         while True:
             code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
@@ -177,8 +163,7 @@ async def add_course_with_media(
             if not await cur.fetchone():
                 break
         cur = await db.execute(
-            "INSERT INTO courses (code, title, description) VALUES (?, ?, ?)",
-            (code, title, description),
+            "INSERT INTO courses (code, title) VALUES (?, ?)", (code, title)
         )
         course_id = cur.lastrowid
         for pos, m in enumerate(media):
@@ -228,7 +213,7 @@ async def delete_course(course_id: int):
 async def get_course_by_code(code: str):
     async with aiosqlite.connect(DB_NAME) as db:
         cur = await db.execute(
-            "SELECT id, code, title, description FROM courses WHERE code=?",
+            "SELECT id, code, title FROM courses WHERE code=?",
             (code.upper(),),
         )
         return await cur.fetchone()
@@ -256,7 +241,7 @@ async def give_course_to_user(user_id: int, course_id: int):
 async def get_user_courses(user_id: int):
     async with aiosqlite.connect(DB_NAME) as db:
         cur = await db.execute("""
-            SELECT c.id, c.code, c.title, c.description
+            SELECT c.id, c.code, c.title
             FROM courses c
             JOIN user_courses uc ON uc.course_id = c.id
             WHERE uc.user_id = ?
@@ -284,14 +269,12 @@ def course_link(code: str) -> str:
 
 def build_course_caption(
     title: str | None,
-    description: str | None,
     media_caption: str | None,
 ) -> str | None:
+    """Название курса + описание этого файла. Пустые части пропускаются."""
     parts = []
     if title:
         parts.append(f"📚 <b>{html.escape(title)}</b>")
-    if description:
-        parts.append(html.escape(description))
     if media_caption:
         parts.append(html.escape(media_caption))
     if not parts:
@@ -359,7 +342,7 @@ def start_kb(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ============ ПОКАЗ КУРСА (постранично, один файл за раз) ============
+# ============ ПОКАЗ КУРСА (постранично) ============
 async def show_course_page(
     chat_id: int,
     user_id: int,
@@ -373,7 +356,7 @@ async def show_course_page(
         return
 
     course_idx = max(0, min(course_idx, len(courses) - 1))
-    course_id, code, title, description = courses[course_idx]
+    course_id, code, title = courses[course_idx]
     total_courses = len(courses)
 
     media = await get_course_media(course_id)
@@ -408,24 +391,18 @@ async def show_course_page(
     if prev_cb:
         nav.append(InlineKeyboardButton(text="◀️", callback_data=prev_cb))
     nav.append(InlineKeyboardButton(
-        text=f"{course_idx+1}/{total_courses} · {media_idx+1}/{total_media}",
+        text=f"{media_idx+1}/{total_media}",
         callback_data="noop",
     ))
     if next_cb:
         nav.append(InlineKeyboardButton(text="▶️", callback_data=next_cb))
     kb = InlineKeyboardMarkup(inline_keyboard=[nav])
 
-    # --- caption ---
-    # на первом файле курса — название + описание курса + описание файла
-    # на остальных — только описание файла
-    if media_idx == 0:
-        caption = build_course_caption(title, description, media_caption)
-    else:
-        caption = html.escape(media_caption) if media_caption else None
+    # --- caption: название курса + описание этого файла ---
+    caption = build_course_caption(title, media_caption)
 
     can_caption = content_type not in NO_CAPTION_TYPES
 
-    # если caption не влезает в тип сообщения — шлём отдельно
     if caption and not can_caption:
         try:
             await bot.send_message(chat_id, caption, parse_mode="HTML")
@@ -465,7 +442,7 @@ async def show_admin_panel(chat_id: int, edit_msg: Message | None = None):
         f"👥 Пользователей: {total_users}\n"
         f"📚 Курсов: {total_courses}\n"
         f"📎 Файлов: {total_media}\n\n"
-        "💡 «➕ Добавить курс» — пошагово: название → файлы с описаниями → описание курса.\n\n"
+        "💡 «➕ Добавить курс» — пошагово: название → файлы с описаниями.\n\n"
         "Выберите действие:"
     )
 
@@ -529,7 +506,7 @@ async def cb_add_course(cb: CallbackQuery, state: FSMContext):
     await state.update_data(title=None, media=[], pending=None)
     await cb.answer()
     await cb.message.edit_text(
-        "➕ <b>Добавление курса — шаг 1 из 3</b>\n\n"
+        "➕ <b>Добавление курса — шаг 1 из 2</b>\n\n"
         "Отправьте <b>название курса</b> одним сообщением.\n"
         "Или /skip, чтобы оставить без названия.\n\n"
         "/cancel — отмена",
@@ -575,7 +552,7 @@ async def cb_edit_media(cb: CallbackQuery, state: FSMContext):
 
     await cb.message.edit_text(
         "🎬 Выберите курс, для которого нужно заменить содержимое "
-        "(старые файлы будут удалены, название и описание курса сохранятся):",
+        "(старые файлы будут удалены, название курса сохранится):",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
 
@@ -795,7 +772,7 @@ async def step1_title(message: Message, state: FSMContext):
 
     await message.answer(
         "✅ Название сохранено.\n\n"
-        "➕ <b>Добавление курса — шаг 2 из 3</b>\n\n"
+        "➕ <b>Добавление курса — шаг 2 из 2</b>\n\n"
         "Отправляйте файлы курса по одному. После каждого файла бот спросит "
         "его описание.\n"
         "Когда закончите — /done.\n\n/cancel — отмена",
@@ -816,27 +793,35 @@ async def step2_media(message: Message, state: FSMContext):
         if message.text == "/done":
             data = await state.get_data()
             media = data.get("media", [])
+            title = data.get("title")
             if not media:
                 await message.answer(
                     "⚠️ Вы ещё не отправили ни одного файла. "
                     "Отправьте файл или /cancel."
                 )
                 return
-            await state.set_state(AdminStates.waiting_new_course_description)
+
+            code = await add_course_with_media(title, media)
+            link = course_link(code)
+            await state.clear()
+
+            title_text = html.escape(title) if title else "—"
             await message.answer(
-                f"✅ Принято файлов: {len(media)}.\n\n"
-                f"➕ <b>Добавление курса — шаг 3 из 3</b>\n\n"
-                f"Отправьте <b>описание курса</b> одним сообщением "
-                f"или /skip, чтобы оставить без описания.",
+                f"✅ <b>Курс создан!</b>\n\n"
+                f"Код: <code>{code}</code>\n"
+                f"Название: {title_text}\n"
+                f"Файлов: {len(media)}\n"
+                f"🔗 Ссылка: {link}\n\n"
+                f"<i>Перешлите ссылку пользователю — он сразу получит курс.</i>",
                 parse_mode="HTML",
-                reply_markup=back_to_panel_kb(),
+                reply_markup=build_course_link_kb(code),
             )
+            await show_admin_panel(message.chat.id)
             return
         await state.clear()
         await message.answer("Действие отменено.")
         return
 
-    # это файл (или текст) — сохраняем как pending и спрашиваем описание
     pending = {
         "chat_id": message.chat.id,
         "message_id": message.message_id,
@@ -853,7 +838,7 @@ async def step2_media(message: Message, state: FSMContext):
     )
 
 
-# ============ FSM: ШАГ 2 — ОПИСАНИЕ К ФАЙЛУ ============
+# ============ FSM: ОПИСАНИЕ К ФАЙЛУ ============
 @dp.message(AdminStates.waiting_new_course_media_caption)
 async def step2_media_caption(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
@@ -892,55 +877,6 @@ async def step2_media_caption(message: Message, state: FSMContext):
         f"Отправьте следующий файл или /done, чтобы закончить.",
         reply_markup=back_to_panel_kb(),
     )
-
-
-# ============ FSM: ШАГ 3 — ОПИСАНИЕ КУРСА ============
-@dp.message(AdminStates.waiting_new_course_description)
-async def step3_description(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
-        await state.clear()
-        await message.answer("⛔ Нет прав.")
-        return
-
-    if message.text and message.text.startswith("/cancel"):
-        await state.clear()
-        await message.answer("Действие отменено.")
-        return
-
-    data = await state.get_data()
-    title = data.get("title")
-    media = data.get("media", [])
-
-    if not media:
-        await state.clear()
-        await message.answer("⚠️ Потеряны данные шага 2. Начните заново: /admin.")
-        return
-
-    if message.text == "/skip":
-        description = None
-    else:
-        if message.content_type != "text":
-            await message.answer("⚠️ Отправьте описание обычным текстом или /skip.")
-            return
-        description = message.text.strip() or None
-
-    code = await add_course_with_media(title, description, media)
-    link = course_link(code)
-    await state.clear()
-
-    title_text = html.escape(title) if title else "—"
-    await message.answer(
-        f"✅ <b>Курс создан!</b>\n\n"
-        f"Код: <code>{code}</code>\n"
-        f"Название: {title_text}\n"
-        f"Описание: {'есть' if description else '—'}\n"
-        f"Файлов: {len(media)}\n"
-        f"🔗 Ссылка: {link}\n\n"
-        f"<i>Перешлите ссылку пользователю — он сразу получит курс.</i>",
-        parse_mode="HTML",
-        reply_markup=build_course_link_kb(code),
-    )
-    await show_admin_panel(message.chat.id)
 
 
 # ============ FSM: ЗАМЕНА СОДЕРЖИМОГО КУРСА ============
