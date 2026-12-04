@@ -3,8 +3,8 @@ import html
 import logging
 import random
 import string
-import aiosqlite
 import os
+import aiosqlite
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, StateFilter
 from aiogram.types import (
@@ -27,15 +27,17 @@ logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-# content_type, у которых Telegram не поддерживает caption
 NO_CAPTION_TYPES = {"text", "video_note", "sticker", "poll", "dice"}
+CAPTION_LIMIT = 1024
 
 
 class AdminStates(StatesGroup):
     waiting_greeting = State()
-    waiting_new_course_media = State()
-    waiting_new_course_title = State()
-    waiting_edit_media = State()
+    waiting_new_course_title = State()            # шаг 1
+    waiting_new_course_media = State()            # шаг 2 — файлы
+    waiting_new_course_media_caption = State()    # шаг 2 — описание к файлу
+    waiting_new_course_description = State()      # шаг 3
+    waiting_edit_media = State()                  # замена (файлы → /done)
     waiting_broadcast = State()
 
 
@@ -59,7 +61,8 @@ async def init_db():
                     CREATE TABLE courses (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         code TEXT UNIQUE NOT NULL,
-                        title TEXT
+                        title TEXT,
+                        description TEXT
                     )
                 """)
                 await db.execute("""
@@ -69,7 +72,8 @@ async def init_db():
                         from_chat_id INTEGER NOT NULL,
                         message_id INTEGER NOT NULL,
                         position INTEGER NOT NULL DEFAULT 0,
-                        content_type TEXT
+                        content_type TEXT,
+                        caption TEXT
                     )
                 """)
                 await db.execute(
@@ -86,7 +90,8 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS courses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 code TEXT UNIQUE NOT NULL,
-                title TEXT
+                title TEXT,
+                description TEXT
             )
         """)
         await db.execute("""
@@ -96,9 +101,22 @@ async def init_db():
                 from_chat_id INTEGER NOT NULL,
                 message_id INTEGER NOT NULL,
                 position INTEGER NOT NULL DEFAULT 0,
-                content_type TEXT
+                content_type TEXT,
+                caption TEXT
             )
         """)
+
+        # --- мягкая миграция: добавить description/caption если их нет ---
+        cur = await db.execute("PRAGMA table_info(courses)")
+        cols = [r[1] for r in await cur.fetchall()]
+        if "description" not in cols:
+            await db.execute("ALTER TABLE courses ADD COLUMN description TEXT")
+
+        cur = await db.execute("PRAGMA table_info(course_media)")
+        cols = [r[1] for r in await cur.fetchall()]
+        if "caption" not in cols:
+            await db.execute("ALTER TABLE course_media ADD COLUMN caption TEXT")
+
         await db.execute("""
             CREATE TABLE IF NOT EXISTS user_courses (
                 user_id INTEGER NOT NULL,
@@ -147,7 +165,11 @@ async def set_greeting(text: str):
         await db.commit()
 
 
-async def add_course_with_media(title: str | None, media: list[dict]) -> str:
+async def add_course_with_media(
+    title: str | None,
+    description: str | None,
+    media: list[dict],
+) -> str:
     async with aiosqlite.connect(DB_NAME) as db:
         while True:
             code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
@@ -155,15 +177,19 @@ async def add_course_with_media(title: str | None, media: list[dict]) -> str:
             if not await cur.fetchone():
                 break
         cur = await db.execute(
-            "INSERT INTO courses (code, title) VALUES (?, ?)", (code, title)
+            "INSERT INTO courses (code, title, description) VALUES (?, ?, ?)",
+            (code, title, description),
         )
         course_id = cur.lastrowid
         for pos, m in enumerate(media):
             await db.execute(
                 "INSERT INTO course_media "
-                "(course_id, from_chat_id, message_id, position, content_type) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (course_id, m["chat_id"], m["message_id"], pos, m.get("content_type")),
+                "(course_id, from_chat_id, message_id, position, content_type, caption) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    course_id, m["chat_id"], m["message_id"], pos,
+                    m.get("content_type"), m.get("caption"),
+                ),
             )
         await db.commit()
         return code
@@ -180,9 +206,12 @@ async def replace_course_media(code: str, media: list[dict]) -> bool:
         for pos, m in enumerate(media):
             await db.execute(
                 "INSERT INTO course_media "
-                "(course_id, from_chat_id, message_id, position, content_type) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (course_id, m["chat_id"], m["message_id"], pos, m.get("content_type")),
+                "(course_id, from_chat_id, message_id, position, content_type, caption) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    course_id, m["chat_id"], m["message_id"], pos,
+                    m.get("content_type"), m.get("caption"),
+                ),
             )
         await db.commit()
         return True
@@ -199,15 +228,16 @@ async def delete_course(course_id: int):
 async def get_course_by_code(code: str):
     async with aiosqlite.connect(DB_NAME) as db:
         cur = await db.execute(
-            "SELECT id, code, title FROM courses WHERE code=?", (code.upper(),)
+            "SELECT id, code, title, description FROM courses WHERE code=?",
+            (code.upper(),),
         )
         return await cur.fetchone()
 
 
-async def get_course_media(course_id: int) -> list[tuple[int, int, str | None]]:
+async def get_course_media(course_id: int):
     async with aiosqlite.connect(DB_NAME) as db:
         cur = await db.execute(
-            "SELECT from_chat_id, message_id, content_type "
+            "SELECT from_chat_id, message_id, content_type, caption "
             "FROM course_media WHERE course_id=? ORDER BY position",
             (course_id,),
         )
@@ -226,7 +256,7 @@ async def give_course_to_user(user_id: int, course_id: int):
 async def get_user_courses(user_id: int):
     async with aiosqlite.connect(DB_NAME) as db:
         cur = await db.execute("""
-            SELECT c.id, c.code, c.title
+            SELECT c.id, c.code, c.title, c.description
             FROM courses c
             JOIN user_courses uc ON uc.course_id = c.id
             WHERE uc.user_id = ?
@@ -250,6 +280,26 @@ async def get_all_courses_with_counts():
 # ============ ХЕЛПЕРЫ ============
 def course_link(code: str) -> str:
     return f"https://t.me/{BOT_USERNAME}?start={code}"
+
+
+def build_course_caption(
+    title: str | None,
+    description: str | None,
+    media_caption: str | None,
+) -> str | None:
+    parts = []
+    if title:
+        parts.append(f"📚 <b>{html.escape(title)}</b>")
+    if description:
+        parts.append(html.escape(description))
+    if media_caption:
+        parts.append(html.escape(media_caption))
+    if not parts:
+        return None
+    text = "\n\n".join(parts)
+    if len(text) > CAPTION_LIMIT:
+        text = text[:CAPTION_LIMIT - 3] + "…"
+    return text
 
 
 async def apply_code_to_user(message: Message, code: str):
@@ -323,7 +373,7 @@ async def show_course_page(
         return
 
     course_idx = max(0, min(course_idx, len(courses) - 1))
-    course_id, code, title = courses[course_idx]
+    course_id, code, title, description = courses[course_idx]
     total_courses = len(courses)
 
     media = await get_course_media(course_id)
@@ -333,9 +383,8 @@ async def show_course_page(
 
     media_idx = max(0, min(media_idx, len(media) - 1))
     total_media = len(media)
-    from_chat_id, message_id, content_type = media[media_idx]
+    from_chat_id, message_id, content_type, media_caption = media[media_idx]
 
-    # удаляем предыдущее сообщение (то, на котором нажали кнопку)
     if delete_msg:
         try:
             await delete_msg.delete()
@@ -366,22 +415,28 @@ async def show_course_page(
         nav.append(InlineKeyboardButton(text="▶️", callback_data=next_cb))
     kb = InlineKeyboardMarkup(inline_keyboard=[nav])
 
-    # --- заголовок только на первом файле курса ---
-    header = None
+    # --- caption ---
+    # на первом файле курса — название + описание курса + описание файла
+    # на остальных — только описание файла
     if media_idx == 0:
-        header = f"📚 Курс {course_idx+1}/{total_courses} · файлов: {total_media}"
-        if title:
-            max_title_len = max(0, 1024 - len(header) - 2)
-            header += "\n\n" + title[:max_title_len]
+        caption = build_course_caption(title, description, media_caption)
+    else:
+        caption = html.escape(media_caption) if media_caption else None
 
-    # если первый файл не поддерживает caption — шлём заголовок отдельно
-    if header and content_type in NO_CAPTION_TYPES:
-        await bot.send_message(chat_id, header)
-        header = None
+    can_caption = content_type not in NO_CAPTION_TYPES
+
+    # если caption не влезает в тип сообщения — шлём отдельно
+    if caption and not can_caption:
+        try:
+            await bot.send_message(chat_id, caption, parse_mode="HTML")
+        except Exception as e:
+            logging.warning(f"caption send failed: {e}")
+        caption = None
 
     kwargs = {"reply_markup": kb}
-    if header:
-        kwargs["caption"] = header
+    if caption:
+        kwargs["caption"] = caption
+        kwargs["parse_mode"] = "HTML"
 
     try:
         await bot.copy_message(
@@ -410,8 +465,7 @@ async def show_admin_panel(chat_id: int, edit_msg: Message | None = None):
         f"👥 Пользователей: {total_users}\n"
         f"📚 Курсов: {total_courses}\n"
         f"📎 Файлов: {total_media}\n\n"
-        "💡 Нажмите «➕ Добавить курс» — бот пошагово попросит "
-        "файлы (можно несколько) и название.\n\n"
+        "💡 «➕ Добавить курс» — пошагово: название → файлы с описаниями → описание курса.\n\n"
         "Выберите действие:"
     )
 
@@ -471,17 +525,13 @@ async def cb_add_course(cb: CallbackQuery, state: FSMContext):
     if cb.from_user.id not in ADMIN_IDS:
         await cb.answer("⛔ Нет прав", show_alert=True)
         return
-    await state.set_state(AdminStates.waiting_new_course_media)
-    await state.update_data(media=[])
+    await state.set_state(AdminStates.waiting_new_course_title)
+    await state.update_data(title=None, media=[], pending=None)
     await cb.answer()
     await cb.message.edit_text(
-        "➕ <b>Добавление курса — шаг 1 из 2</b>\n\n"
-        "Отправляйте файлы курса по одному (можно много):\n"
-        "• 🎬 видео\n"
-        "• 📄 документ\n"
-        "• 🎧 аудио\n"
-        "• 🖼 фото\n\n"
-        "Когда закончите — отправьте /done.\n"
+        "➕ <b>Добавление курса — шаг 1 из 3</b>\n\n"
+        "Отправьте <b>название курса</b> одним сообщением.\n"
+        "Или /skip, чтобы оставить без названия.\n\n"
         "/cancel — отмена",
         parse_mode="HTML",
         reply_markup=back_to_panel_kb(),
@@ -525,7 +575,7 @@ async def cb_edit_media(cb: CallbackQuery, state: FSMContext):
 
     await cb.message.edit_text(
         "🎬 Выберите курс, для которого нужно заменить содержимое "
-        "(старые файлы будут удалены):",
+        "(старые файлы будут удалены, название и описание курса сохранятся):",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
 
@@ -719,9 +769,44 @@ async def cb_show_link(cb: CallbackQuery):
     )
 
 
-# ============ FSM: ДОБАВЛЕНИЕ КУРСА — ШАГ 1 (набор файлов) ============
+# ============ FSM: ШАГ 1 — НАЗВАНИЕ ============
+@dp.message(AdminStates.waiting_new_course_title)
+async def step1_title(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        await message.answer("⛔ Нет прав.")
+        return
+
+    if message.text and message.text.startswith("/cancel"):
+        await state.clear()
+        await message.answer("Действие отменено.")
+        return
+
+    if message.text == "/skip":
+        title = None
+    else:
+        if message.content_type != "text":
+            await message.answer("⚠️ Отправьте название обычным текстом или /skip.")
+            return
+        title = message.text.strip() or None
+
+    await state.update_data(title=title, media=[], pending=None)
+    await state.set_state(AdminStates.waiting_new_course_media)
+
+    await message.answer(
+        "✅ Название сохранено.\n\n"
+        "➕ <b>Добавление курса — шаг 2 из 3</b>\n\n"
+        "Отправляйте файлы курса по одному. После каждого файла бот спросит "
+        "его описание.\n"
+        "Когда закончите — /done.\n\n/cancel — отмена",
+        parse_mode="HTML",
+        reply_markup=back_to_panel_kb(),
+    )
+
+
+# ============ FSM: ШАГ 2 — ФАЙЛЫ ============
 @dp.message(AdminStates.waiting_new_course_media)
-async def step1_receive_media(message: Message, state: FSMContext):
+async def step2_media(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
         await state.clear()
         await message.answer("⛔ Нет прав.")
@@ -737,12 +822,12 @@ async def step1_receive_media(message: Message, state: FSMContext):
                     "Отправьте файл или /cancel."
                 )
                 return
-            await state.set_state(AdminStates.waiting_new_course_title)
+            await state.set_state(AdminStates.waiting_new_course_description)
             await message.answer(
                 f"✅ Принято файлов: {len(media)}.\n\n"
-                f"➕ <b>Добавление курса — шаг 2 из 2</b>\n\n"
-                f"Отправьте <b>название курса</b> одним сообщением "
-                f"или /skip, чтобы оставить без названия.",
+                f"➕ <b>Добавление курса — шаг 3 из 3</b>\n\n"
+                f"Отправьте <b>описание курса</b> одним сообщением "
+                f"или /skip, чтобы оставить без описания.",
                 parse_mode="HTML",
                 reply_markup=back_to_panel_kb(),
             )
@@ -751,24 +836,26 @@ async def step1_receive_media(message: Message, state: FSMContext):
         await message.answer("Действие отменено.")
         return
 
-    data = await state.get_data()
-    media = data.get("media", [])
-    media.append({
+    # это файл (или текст) — сохраняем как pending и спрашиваем описание
+    pending = {
         "chat_id": message.chat.id,
         "message_id": message.message_id,
         "content_type": message.content_type,
-    })
-    await state.update_data(media=media)
+    }
+    await state.update_data(pending=pending)
+    await state.set_state(AdminStates.waiting_new_course_media_caption)
 
     await message.answer(
-        f"✅ Добавлено ({len(media)}). "
-        f"Отправьте ещё файл или /done, чтобы закончить."
+        "✏️ Отправьте <b>описание к этому файлу</b> одним сообщением "
+        "или /skip, если описание не нужно.",
+        parse_mode="HTML",
+        reply_markup=back_to_panel_kb(),
     )
 
 
-# ============ FSM: ДОБАВЛЕНИЕ КУРСА — ШАГ 2 (название) ============
-@dp.message(AdminStates.waiting_new_course_title)
-async def step2_receive_title(message: Message, state: FSMContext):
+# ============ FSM: ШАГ 2 — ОПИСАНИЕ К ФАЙЛУ ============
+@dp.message(AdminStates.waiting_new_course_media_caption)
+async def step2_media_caption(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
         await state.clear()
         await message.answer("⛔ Нет прав.")
@@ -780,22 +867,64 @@ async def step2_receive_title(message: Message, state: FSMContext):
         return
 
     data = await state.get_data()
+    pending = data.get("pending")
+    if not pending:
+        await state.clear()
+        await message.answer("⚠️ Потерян файл. Начните заново: /admin.")
+        return
+
+    if message.text == "/skip":
+        caption = None
+    else:
+        if message.content_type != "text":
+            await message.answer("⚠️ Отправьте описание обычным текстом или /skip.")
+            return
+        caption = message.text.strip() or None
+
+    pending["caption"] = caption
+    media = data.get("media", [])
+    media.append(pending)
+    await state.update_data(media=media, pending=None)
+    await state.set_state(AdminStates.waiting_new_course_media)
+
+    await message.answer(
+        f"✅ Файл добавлен (всего: {len(media)}).\n"
+        f"Отправьте следующий файл или /done, чтобы закончить.",
+        reply_markup=back_to_panel_kb(),
+    )
+
+
+# ============ FSM: ШАГ 3 — ОПИСАНИЕ КУРСА ============
+@dp.message(AdminStates.waiting_new_course_description)
+async def step3_description(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        await message.answer("⛔ Нет прав.")
+        return
+
+    if message.text and message.text.startswith("/cancel"):
+        await state.clear()
+        await message.answer("Действие отменено.")
+        return
+
+    data = await state.get_data()
+    title = data.get("title")
     media = data.get("media", [])
 
     if not media:
         await state.clear()
-        await message.answer("⚠️ Потеряны данные шага 1. Начните заново: /admin.")
+        await message.answer("⚠️ Потеряны данные шага 2. Начните заново: /admin.")
         return
 
     if message.text == "/skip":
-        title = None
+        description = None
     else:
         if message.content_type != "text":
-            await message.answer("⚠️ Отправьте название обычным текстом или /skip.")
+            await message.answer("⚠️ Отправьте описание обычным текстом или /skip.")
             return
-        title = message.text.strip() or None
+        description = message.text.strip() or None
 
-    code = await add_course_with_media(title, media)
+    code = await add_course_with_media(title, description, media)
     link = course_link(code)
     await state.clear()
 
@@ -804,6 +933,7 @@ async def step2_receive_title(message: Message, state: FSMContext):
         f"✅ <b>Курс создан!</b>\n\n"
         f"Код: <code>{code}</code>\n"
         f"Название: {title_text}\n"
+        f"Описание: {'есть' if description else '—'}\n"
         f"Файлов: {len(media)}\n"
         f"🔗 Ссылка: {link}\n\n"
         f"<i>Перешлите ссылку пользователю — он сразу получит курс.</i>",
