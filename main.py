@@ -33,9 +33,9 @@ NO_CAPTION_TYPES = {"text", "video_note", "sticker", "poll", "dice"}
 
 class AdminStates(StatesGroup):
     waiting_greeting = State()
-    waiting_new_course_media = State()   # шаг 1: набор файлов
-    waiting_new_course_title = State()   # шаг 2: название
-    waiting_edit_media = State()         # замена набора
+    waiting_new_course_media = State()
+    waiting_new_course_title = State()
+    waiting_edit_media = State()
     waiting_broadcast = State()
 
 
@@ -54,7 +54,6 @@ async def init_db():
             cur = await db.execute("PRAGMA table_info(courses)")
             cols = [r[1] for r in await cur.fetchall()]
             if "message_id" in cols and "from_chat_id" in cols:
-                # старая схема — пересоздаём
                 await db.execute("ALTER TABLE courses RENAME TO courses_old")
                 await db.execute("""
                     CREATE TABLE courses (
@@ -270,23 +269,13 @@ async def apply_code_to_user(message: Message, code: str):
 
     courses = await get_user_courses(message.from_user.id)
     idx = next((i for i, c in enumerate(courses) if c[0] == course_id), 0)
-    await show_course(message.chat.id, message.from_user.id, idx)
+    await show_course_page(message.chat.id, message.from_user.id, idx, 0)
 
 
 def build_course_link_kb(code: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔗 Показать ссылку", callback_data=f"showlink_{code}")]
     ])
-
-
-def build_nav_kb(index: int, total: int) -> InlineKeyboardMarkup:
-    nav = []
-    if index > 0:
-        nav.append(InlineKeyboardButton(text="◀️", callback_data=f"nav_{index-1}"))
-    nav.append(InlineKeyboardButton(text=f"{index+1} / {total}", callback_data="noop"))
-    if index < total - 1:
-        nav.append(InlineKeyboardButton(text="▶️", callback_data=f"nav_{index+1}"))
-    return InlineKeyboardMarkup(inline_keyboard=[nav])
 
 
 # ============ КЛАВИАТУРЫ ============
@@ -320,78 +309,90 @@ def start_kb(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ============ ПОКАЗ КУРСА (все файлы) ============
-async def show_course(chat_id: int, user_id: int, index: int, delete_msg: Message | None = None):
+# ============ ПОКАЗ КУРСА (постранично, один файл за раз) ============
+async def show_course_page(
+    chat_id: int,
+    user_id: int,
+    course_idx: int,
+    media_idx: int,
+    delete_msg: Message | None = None,
+):
     courses = await get_user_courses(user_id)
     if not courses:
         await bot.send_message(chat_id, "У вас нет курсов.")
         return
 
-    index = max(0, min(index, len(courses) - 1))
-    course_id, code, title = courses[index]
-    total = len(courses)
+    course_idx = max(0, min(course_idx, len(courses) - 1))
+    course_id, code, title = courses[course_idx]
+    total_courses = len(courses)
 
     media = await get_course_media(course_id)
     if not media:
         await bot.send_message(chat_id, "❌ У курса нет содержимого.")
         return
 
-    kb = build_nav_kb(index, total)
+    media_idx = max(0, min(media_idx, len(media) - 1))
+    total_media = len(media)
+    from_chat_id, message_id, content_type = media[media_idx]
 
+    # удаляем предыдущее сообщение (то, на котором нажали кнопку)
     if delete_msg:
         try:
             await delete_msg.delete()
         except Exception:
             pass
 
-    header = f"📚 Курс {index+1}/{total} · файлов: {len(media)}"
-    if title:
-        max_title_len = max(0, 1024 - len(header) - 2)
-        header += "\n\n" + title[:max_title_len]
+    # --- навигация ---
+    prev_cb = None
+    if media_idx > 0:
+        prev_cb = f"pg_{course_idx}_{media_idx-1}"
+    elif course_idx > 0:
+        prev_cb = f"pg_{course_idx-1}_0"
 
-    total_media = len(media)
-    for i, (from_chat_id, message_id, content_type) in enumerate(media):
-        is_first = (i == 0)
-        is_last = (i == total_media - 1)
+    next_cb = None
+    if media_idx < total_media - 1:
+        next_cb = f"pg_{course_idx}_{media_idx+1}"
+    elif course_idx < total_courses - 1:
+        next_cb = f"pg_{course_idx+1}_0"
 
-        # если первый элемент не поддерживает caption — отправляем заголовок отдельно
-        if is_first and content_type in NO_CAPTION_TYPES:
-            await bot.send_message(
-                chat_id, header,
-                reply_markup=kb if is_last else None,
-            )
-            try:
-                await bot.copy_message(
-                    chat_id=chat_id,
-                    from_chat_id=from_chat_id,
-                    message_id=message_id,
-                    reply_markup=kb if is_last else None,
-                )
-            except Exception as e:
-                logging.error(f"copy_message failed: {e}")
-            continue
+    nav = []
+    if prev_cb:
+        nav.append(InlineKeyboardButton(text="◀️", callback_data=prev_cb))
+    nav.append(InlineKeyboardButton(
+        text=f"{course_idx+1}/{total_courses} · {media_idx+1}/{total_media}",
+        callback_data="noop",
+    ))
+    if next_cb:
+        nav.append(InlineKeyboardButton(text="▶️", callback_data=next_cb))
+    kb = InlineKeyboardMarkup(inline_keyboard=[nav])
 
-        kwargs = {}
-        if is_first:
-            kwargs["caption"] = header
-        if is_last:
-            kwargs["reply_markup"] = kb
+    # --- заголовок только на первом файле курса ---
+    header = None
+    if media_idx == 0:
+        header = f"📚 Курс {course_idx+1}/{total_courses} · файлов: {total_media}"
+        if title:
+            max_title_len = max(0, 1024 - len(header) - 2)
+            header += "\n\n" + title[:max_title_len]
 
-        try:
-            await bot.copy_message(
-                chat_id=chat_id,
-                from_chat_id=from_chat_id,
-                message_id=message_id,
-                **kwargs,
-            )
-        except Exception as e:
-            logging.error(f"copy_message failed: {e}")
-            # не блокируем остальные файлы — просто сообщаем об одной ошибке
-            if is_last:
-                await bot.send_message(
-                    chat_id, "⚠️ Часть файлов не удалось отправить.",
-                    reply_markup=kb,
-                )
+    # если первый файл не поддерживает caption — шлём заголовок отдельно
+    if header and content_type in NO_CAPTION_TYPES:
+        await bot.send_message(chat_id, header)
+        header = None
+
+    kwargs = {"reply_markup": kb}
+    if header:
+        kwargs["caption"] = header
+
+    try:
+        await bot.copy_message(
+            chat_id=chat_id,
+            from_chat_id=from_chat_id,
+            message_id=message_id,
+            **kwargs,
+        )
+    except Exception as e:
+        logging.error(f"copy_message failed: {e}")
+        await bot.send_message(chat_id, "❌ Не удалось отправить файл.", reply_markup=kb)
 
 
 # ============ ПАНЕЛЬ ============
@@ -746,7 +747,6 @@ async def step1_receive_media(message: Message, state: FSMContext):
                 reply_markup=back_to_panel_kb(),
             )
             return
-        # /cancel и любые другие команды
         await state.clear()
         await message.answer("Действие отменено.")
         return
@@ -865,8 +865,7 @@ async def step_edit_media(message: Message, state: FSMContext):
     await state.update_data(media=media)
 
     await message.answer(
-        f"✅ Добавлено ({len(media)}). "
-        f"Отправьте ещё или /done."
+        f"✅ Добавлено ({len(media)}). Отправьте ещё или /done."
     )
 
 
@@ -920,18 +919,22 @@ async def cb_view_courses(cb: CallbackQuery):
         )
         return
     await cb.answer()
-    await show_course(cb.message.chat.id, cb.from_user.id, 0, delete_msg=cb.message)
+    await show_course_page(cb.message.chat.id, cb.from_user.id, 0, 0, delete_msg=cb.message)
 
 
-@dp.callback_query(F.data.startswith("nav_"))
-async def cb_nav(cb: CallbackQuery):
+@dp.callback_query(F.data.startswith("pg_"))
+async def cb_page(cb: CallbackQuery):
     try:
-        index = int(cb.data.split("_", 1)[1])
+        _, ci, mi = cb.data.split("_")
+        course_idx = int(ci)
+        media_idx = int(mi)
     except (ValueError, IndexError):
         await cb.answer()
         return
     await cb.answer()
-    await show_course(cb.message.chat.id, cb.from_user.id, index, delete_msg=cb.message)
+    await show_course_page(
+        cb.message.chat.id, cb.from_user.id, course_idx, media_idx, delete_msg=cb.message
+    )
 
 
 @dp.callback_query(F.data == "noop")
