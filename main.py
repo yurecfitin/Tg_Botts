@@ -33,9 +33,9 @@ CAPTION_LIMIT = 1024
 
 class AdminStates(StatesGroup):
     waiting_greeting = State()
-    waiting_new_course_title = State()            # шаг 1
-    waiting_new_course_media = State()            # шаг 2 — файлы
-    waiting_new_course_media_caption = State()    # шаг 2 — описание к файлу
+    waiting_new_course_title = State()
+    waiting_new_course_media = State()
+    waiting_new_course_media_caption = State()
     waiting_edit_media = State()
     waiting_broadcast = State()
 
@@ -250,6 +250,15 @@ async def get_user_courses(user_id: int):
         return await cur.fetchall()
 
 
+async def user_has_course(user_id: int, course_id: int) -> bool:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cur = await db.execute(
+            "SELECT 1 FROM user_courses WHERE user_id=? AND course_id=?",
+            (user_id, course_id),
+        )
+        return (await cur.fetchone()) is not None
+
+
 async def get_all_courses_with_counts():
     async with aiosqlite.connect(DB_NAME) as db:
         cur = await db.execute("""
@@ -267,11 +276,7 @@ def course_link(code: str) -> str:
     return f"https://t.me/{BOT_USERNAME}?start={code}"
 
 
-def build_course_caption(
-    title: str | None,
-    media_caption: str | None,
-) -> str | None:
-    """Название курса + описание этого файла. Пустые части пропускаются."""
+def build_course_caption(title: str | None, media_caption: str | None) -> str | None:
     parts = []
     if title:
         parts.append(f"📚 <b>{html.escape(title)}</b>")
@@ -292,7 +297,7 @@ async def apply_code_to_user(message: Message, code: str):
         return
 
     course_id = course[0]
-    already = any(c[0] == course_id for c in await get_user_courses(message.from_user.id))
+    already = await user_has_course(message.from_user.id, course_id)
     await give_course_to_user(message.from_user.id, course_id)
 
     await message.answer(
@@ -300,9 +305,7 @@ async def apply_code_to_user(message: Message, code: str):
         else "✅ Курс добавлен! Открываю..."
     )
 
-    courses = await get_user_courses(message.from_user.id)
-    idx = next((i for i, c in enumerate(courses) if c[0] == course_id), 0)
-    await show_course_page(message.chat.id, message.from_user.id, idx, 0)
+    await show_course_page(message.chat.id, message.from_user.id, course_id, 0)
 
 
 def build_course_link_kb(code: str) -> InlineKeyboardMarkup:
@@ -342,22 +345,60 @@ def start_kb(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ============ ПОКАЗ КУРСА (постранично) ============
+# ============ СПИСОК КУРСОВ ПОЛЬЗОВАТЕЛЯ ============
+async def show_course_list(chat_id: int, user_id: int, delete_msg: Message | None = None):
+    if delete_msg:
+        try:
+            await delete_msg.delete()
+        except Exception:
+            pass
+
+    courses = await get_user_courses(user_id)
+    if not courses:
+        await bot.send_message(
+            chat_id,
+            "📚 У вас пока нет курсов.\n\n"
+            "Откройте ссылку от администратора, чтобы получить доступ."
+        )
+        return
+
+    buttons = []
+    for cid, code, title in courses:
+        label = title or "Без названия"
+        if len(label) > 60:
+            label = label[:57] + "…"
+        buttons.append([InlineKeyboardButton(text=f"📖 {label}", callback_data=f"oc_{cid}")])
+
+    await bot.send_message(
+        chat_id,
+        "📚 <b>Ваши курсы</b>\n\nВыберите курс:",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+
+
+# ============ ПОКАЗ КУРСА (постранично, внутри одного курса) ============
 async def show_course_page(
     chat_id: int,
     user_id: int,
-    course_idx: int,
+    course_id: int,
     media_idx: int,
     delete_msg: Message | None = None,
 ):
-    courses = await get_user_courses(user_id)
-    if not courses:
-        await bot.send_message(chat_id, "У вас нет курсов.")
+    # проверяем доступ
+    if not await user_has_course(user_id, course_id):
+        await bot.send_message(chat_id, "❌ У вас нет доступа к этому курсу.")
         return
 
-    course_idx = max(0, min(course_idx, len(courses) - 1))
-    course_id, code, title = courses[course_idx]
-    total_courses = len(courses)
+    async with aiosqlite.connect(DB_NAME) as db:
+        cur = await db.execute(
+            "SELECT code, title FROM courses WHERE id=?", (course_id,)
+        )
+        row = await cur.fetchone()
+    if not row:
+        await bot.send_message(chat_id, "❌ Курс не найден.")
+        return
+    code, title = row
 
     media = await get_course_media(course_id)
     if not media:
@@ -374,33 +415,32 @@ async def show_course_page(
         except Exception:
             pass
 
-    # --- навигация ---
-    prev_cb = None
-    if media_idx > 0:
-        prev_cb = f"pg_{course_idx}_{media_idx-1}"
-    elif course_idx > 0:
-        prev_cb = f"pg_{course_idx-1}_0"
-
-    next_cb = None
-    if media_idx < total_media - 1:
-        next_cb = f"pg_{course_idx}_{media_idx+1}"
-    elif course_idx < total_courses - 1:
-        next_cb = f"pg_{course_idx+1}_0"
-
+    # --- навигация только внутри курса ---
     nav = []
-    if prev_cb:
-        nav.append(InlineKeyboardButton(text="◀️", callback_data=prev_cb))
+    if media_idx > 0:
+        nav.append(InlineKeyboardButton(
+            text="◀️", callback_data=f"pg_{course_id}_{media_idx-1}"
+        ))
+    else:
+        nav.append(InlineKeyboardButton(text="◀️", callback_data="noop"))
+
     nav.append(InlineKeyboardButton(
-        text=f"{media_idx+1}/{total_media}",
-        callback_data="noop",
+        text=f"{media_idx+1}/{total_media}", callback_data="noop"
     ))
-    if next_cb:
-        nav.append(InlineKeyboardButton(text="▶️", callback_data=next_cb))
-    kb = InlineKeyboardMarkup(inline_keyboard=[nav])
 
-    # --- caption: название курса + описание этого файла ---
+    if media_idx < total_media - 1:
+        nav.append(InlineKeyboardButton(
+            text="▶️", callback_data=f"pg_{course_id}_{media_idx+1}"
+        ))
+    else:
+        nav.append(InlineKeyboardButton(text="▶️", callback_data="noop"))
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        nav,
+        [InlineKeyboardButton(text="📚 Все курсы", callback_data="view_courses")],
+    ])
+
     caption = build_course_caption(title, media_caption)
-
     can_caption = content_type not in NO_CAPTION_TYPES
 
     if caption and not can_caption:
@@ -977,29 +1017,45 @@ async def do_broadcast(message: Message, state: FSMContext):
 # ============ CALLBACK'И ПОЛЬЗОВАТЕЛЯ ============
 @dp.callback_query(F.data == "view_courses")
 async def cb_view_courses(cb: CallbackQuery):
-    courses = await get_user_courses(cb.from_user.id)
-    if not courses:
-        await cb.answer(
-            "У вас нет курсов. Откройте ссылку от админа, чтобы получить доступ.",
-            show_alert=True,
-        )
-        return
     await cb.answer()
-    await show_course_page(cb.message.chat.id, cb.from_user.id, 0, 0, delete_msg=cb.message)
+    await show_course_list(cb.message.chat.id, cb.from_user.id, delete_msg=cb.message)
+
+
+@dp.callback_query(F.data.startswith("oc_"))
+async def cb_open_course(cb: CallbackQuery):
+    try:
+        course_id = int(cb.data.split("_", 1)[1])
+    except (ValueError, IndexError):
+        await cb.answer()
+        return
+
+    if not await user_has_course(cb.from_user.id, course_id):
+        await cb.answer("⛔ У вас нет доступа к этому курсу", show_alert=True)
+        return
+
+    await cb.answer()
+    await show_course_page(
+        cb.message.chat.id, cb.from_user.id, course_id, 0, delete_msg=cb.message
+    )
 
 
 @dp.callback_query(F.data.startswith("pg_"))
 async def cb_page(cb: CallbackQuery):
     try:
         _, ci, mi = cb.data.split("_")
-        course_idx = int(ci)
+        course_id = int(ci)
         media_idx = int(mi)
     except (ValueError, IndexError):
         await cb.answer()
         return
+
+    if not await user_has_course(cb.from_user.id, course_id):
+        await cb.answer("⛔ У вас нет доступа к этому курсу", show_alert=True)
+        return
+
     await cb.answer()
     await show_course_page(
-        cb.message.chat.id, cb.from_user.id, course_idx, media_idx, delete_msg=cb.message
+        cb.message.chat.id, cb.from_user.id, course_id, media_idx, delete_msg=cb.message
     )
 
 
