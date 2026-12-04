@@ -1,19 +1,21 @@
 import asyncio
 import html
+import json
 import logging
 import random
 import string
-import aiosqlite
+from typing import Any, Optional
 import os
+import aiosqlite
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.base import BaseStorage, StorageKey, StateType
 from aiogram.types import (
     Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton
 )
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
 
 # ============ КОНФИГ ============
 BOT_TOKEN = os.getenv("TOKEN")
@@ -25,10 +27,120 @@ BOT_USERNAME: str | None = None
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher(storage=MemoryStorage())
 
 NO_CAPTION_TYPES = {"text", "video_note", "sticker", "poll", "dice"}
 CAPTION_LIMIT = 1024
+
+
+# ============ ПЕРСИСТЕНТНОЕ FSM-ХРАНИЛИЩЕ (SQLite) ============
+class SQLiteFSMStorage(BaseStorage):
+    """FSM-хранилище на SQLite — переживает перезапуск бота."""
+
+    def __init__(self, db_path: str = DB_NAME):
+        self.db_path = db_path
+        self._schema_ready = False
+
+    async def _ensure_schema(self):
+        if self._schema_ready:
+            return
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA journal_mode=WAL")
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS fsm_states (
+                    bot_id  INTEGER NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    destiny TEXT NOT NULL DEFAULT 'default',
+                    state   TEXT,
+                    data    TEXT,
+                    PRIMARY KEY (bot_id, chat_id, user_id, destiny)
+                )
+            """)
+            await db.commit()
+        self._schema_ready = True
+
+    @staticmethod
+    def _state_to_str(state: StateType) -> Optional[str]:
+        if state is None:
+            return None
+        if isinstance(state, State):
+            return state.state
+        return str(state)
+
+    async def set_state(self, key: StorageKey, state: StateType = None) -> None:
+        await self._ensure_schema()
+        state_str = self._state_to_str(state)
+        async with aiosqlite.connect(self.db_path) as db:
+            # сохраняем текущие data, меняя только state
+            cur = await db.execute(
+                "SELECT data FROM fsm_states "
+                "WHERE bot_id=? AND chat_id=? AND user_id=? AND destiny=?",
+                (key.bot_id, key.chat_id, key.user_id, key.destiny),
+            )
+            row = await cur.fetchone()
+            data_json = row[0] if row and row[0] is not None else "{}"
+            await db.execute("""
+                INSERT INTO fsm_states (bot_id, chat_id, user_id, destiny, state, data)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bot_id, chat_id, user_id, destiny) DO UPDATE SET
+                    state = excluded.state,
+                    data  = excluded.data
+            """, (key.bot_id, key.chat_id, key.user_id, key.destiny, state_str, data_json))
+            await db.commit()
+
+    async def get_state(self, key: StorageKey) -> Optional[str]:
+        await self._ensure_schema()
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "SELECT state FROM fsm_states "
+                "WHERE bot_id=? AND chat_id=? AND user_id=? AND destiny=?",
+                (key.bot_id, key.chat_id, key.user_id, key.destiny),
+            )
+            row = await cur.fetchone()
+            return row[0] if row and row[0] else None
+
+    async def set_data(self, key: StorageKey, data: dict[str, Any]) -> None:
+        await self._ensure_schema()
+        data_json = json.dumps(data, ensure_ascii=False)
+        async with aiosqlite.connect(self.db_path) as db:
+            # сохраняем текущий state, меняя только data
+            cur = await db.execute(
+                "SELECT state FROM fsm_states "
+                "WHERE bot_id=? AND chat_id=? AND user_id=? AND destiny=?",
+                (key.bot_id, key.chat_id, key.user_id, key.destiny),
+            )
+            row = await cur.fetchone()
+            state_str = row[0] if row else None
+            await db.execute("""
+                INSERT INTO fsm_states (bot_id, chat_id, user_id, destiny, state, data)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bot_id, chat_id, user_id, destiny) DO UPDATE SET
+                    state = excluded.state,
+                    data  = excluded.data
+            """, (key.bot_id, key.chat_id, key.user_id, key.destiny, state_str, data_json))
+            await db.commit()
+
+    async def get_data(self, key: StorageKey) -> dict[str, Any]:
+        await self._ensure_schema()
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "SELECT data FROM fsm_states "
+                "WHERE bot_id=? AND chat_id=? AND user_id=? AND destiny=?",
+                (key.bot_id, key.chat_id, key.user_id, key.destiny),
+            )
+            row = await cur.fetchone()
+            if not row or not row[0]:
+                return {}
+            try:
+                return json.loads(row[0])
+            except json.JSONDecodeError:
+                return {}
+
+    async def close(self) -> None:
+        pass
+
+
+dp = Dispatcher(storage=SQLiteFSMStorage(DB_NAME))
 
 
 class AdminStates(StatesGroup):
@@ -119,6 +231,18 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
+            )
+        """)
+        # таблица FSM-состояний (создаётся ещё и в SQLiteFSMStorage)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS fsm_states (
+                bot_id  INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                destiny TEXT NOT NULL DEFAULT 'default',
+                state   TEXT,
+                data    TEXT,
+                PRIMARY KEY (bot_id, chat_id, user_id, destiny)
             )
         """)
         await db.execute(
@@ -377,7 +501,7 @@ async def show_course_list(chat_id: int, user_id: int, delete_msg: Message | Non
     )
 
 
-# ============ ПОКАЗ КУРСА (постранично, внутри одного курса) ============
+# ============ ПОКАЗ КУРСА ============
 async def show_course_page(
     chat_id: int,
     user_id: int,
@@ -385,7 +509,6 @@ async def show_course_page(
     media_idx: int,
     delete_msg: Message | None = None,
 ):
-    # проверяем доступ
     if not await user_has_course(user_id, course_id):
         await bot.send_message(chat_id, "❌ У вас нет доступа к этому курсу.")
         return
@@ -415,7 +538,6 @@ async def show_course_page(
         except Exception:
             pass
 
-    # --- навигация только внутри курса ---
     nav = []
     if media_idx > 0:
         nav.append(InlineKeyboardButton(
@@ -919,7 +1041,7 @@ async def step2_media_caption(message: Message, state: FSMContext):
     )
 
 
-# ============ FSM: ЗАМЕНА СОДЕРЖИМОГО КУРСА ============
+# ============ FSM: ЗАМЕНА СОДЕРЖИМОГО ============
 @dp.message(AdminStates.waiting_edit_media)
 async def step_edit_media(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
@@ -1064,7 +1186,7 @@ async def cb_noop(cb: CallbackQuery):
     await cb.answer()
 
 
-# ============ ВВОД КОДА ПОЛЬЗОВАТЕЛЕМ (fallback) ============
+# ============ ВВОД КОДА ПОЛЬЗОВАТЕЛЕМ ============
 @dp.message(F.text, StateFilter(None))
 async def handle_code(message: Message, state: FSMContext):
     if message.text.startswith("/"):
